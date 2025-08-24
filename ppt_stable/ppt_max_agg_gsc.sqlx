@@ -1,0 +1,173 @@
+config {
+  type: "table",
+  schema: "insync_3m",
+  bigquery: {
+    clusterBy: ["product_contract_category", "manufacturer_top_parent_name", "transaction_month"]
+  },
+  tags: ["insync", "3m", "ssp", "mrb_dev"],
+  description: "TODO.",
+  columns: {
+
+  },
+  assertions: {
+
+  }
+}
+
+
+WITH filter_to_rights AS (
+
+	/* IMPORTANT: This data model cannot include premier_ascend_surpass_member, as that would identify ASCEND/SURPASS and 
+	since this model has both quantity and spend, the ability to calculate an ASP for ASCEND/SURPASS. */
+	SELECT * EXCEPT(premier_ascend_surpass_member, has_rights)
+	FROM ${ref('ssp_create_provider_transaction_base', 'ppt_product_month_agg_gsc')}
+	WHERE
+		has_rights = TRUE
+
+),
+
+/* The following weights are updated by inspecting the workbook tabs listed below. Last update: 5/30/25 */
+
+/* BLOCK: Premier GPO Extrapolation */
+/* Premier GPO Stable Sample as % of Total Premier GPO Sample:
+    1) Supplier Growth Analysis workbook
+    2) Stable Sample as % of Total Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+    4) Take the value where Current Premier GPO Member = 'True' and Facility Present in All Months of Context = 'True'
+*/
+/* Premier GPO Stable Sample w/ Rights as % of Premier GPO Stable Sample:
+    1) Supplier Growth Analysis workbook
+    2) Has Rights as % of Stable Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+        - Facility Present in All Months of Context = 'True'
+    4) Take the value where Current Premier GPO Member = 'True' and Has Rights = 'True'
+*/
+/* END BLOCK: Premier GPO Extrapolation */
+
+
+/* BLOCK: US Acute Care Extrapolation */
+/* Total Sample as % of National Population:
+    1) Sample Representativeness workbook
+    2) Acute Beds Backfilled (Y/N In Premier Data) worksheet
+    3) Ensure sheet is filtered only on:
+        - DHC Hospital Type (remove Null and Health System)
+    4) Take the value for Total Acute Beds Backfilled IF Hospital where In Premier Data Extended = 'True'
+*/
+/* Stable Sample as % of Total Sample:
+    1) Supplier Growth Analysis workbook
+    2) Stable Sample as % of Total Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+    4) Take the Grand Total value where Facility Present in All Months of Context = 'True'
+*/
+/* Stable Sample w/ Rights as % of Total Stable Sample:
+    1) Supplier Growth Analysis workbook
+    2) Has Rights as % of Stable Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+        - Facility Present in All Months of Context = 'True'
+    4) Take the Grand Total value where Has Rights = 'True'
+*/
+/* END BLOCK: US Acute Care Extrapolation */
+
+/* Non-Premier GPO Sample as % of Total SAMPLE - Sample Representativeness workbook, Acute Beds Backfilled (Y/N In Premier GPO sheet - filter to In Premier Data = TRUE and Data Rights Excluded = FALSE - Take % of Total Acute Beds Backfilled IF Hospital for Premier GPO Member = FALSE. */
+
+perform_extrapolation AS (
+
+    SELECT
+        *,
+
+        CASE
+            WHEN premier_gpo_member THEN
+                total_transaction_line_amount / 0.857 / 1.000
+            ELSE
+                total_transaction_line_amount / 0.908 / 0.835 / 0.053
+        END AS estimated_spend_same_store,
+
+        CASE
+            WHEN premier_gpo_member THEN
+                total_transaction_quantity_in_predicted_uom / 0.857 / 1.000
+            ELSE
+                total_transaction_quantity_in_predicted_uom / 0.908 / 0.835 / 0.053
+        END AS estimated_quantity_eaches_same_store,
+
+        CASE
+            WHEN premier_gpo_member THEN
+                total_transaction_line_amount_yoy_delta_same_dim / 0.857 / 1.000
+            ELSE
+                total_transaction_line_amount_yoy_delta_same_dim / 0.908 / 0.835 / 0.053
+        END AS estimated_impact_of_adoption_change_on_spend_same_store,
+
+        CASE
+            WHEN premier_gpo_member THEN
+                count_of_departments_where_mfr_tp_is_primary_gsc / 0.857 / 1.000
+            ELSE
+                count_of_departments_where_mfr_tp_is_primary_gsc / 0.908 / 0.835 / 0.053
+        END AS estimated_count_of_departments_where_mfr_tp_is_primary_gsc,
+
+        /* Extrapolations With Weighting
+            -Account for the size of our total sample vs. the size of the population
+                -> Divide by 'Total Sample as % of National Population = 0.251'
+            -Account for the size of the stable sample vs. the size of the total sample
+                -> Divide by 'Stable Sample as % of Total Sample = 0.856'
+            -Account for the size of the stable sample with data rights vs. the size of the total stable sample
+                -> Divide by 'Stable Sample w/ Rights as % of Total Stable Sample = 0.991'
+        */
+        /* Premier GPO influence = 0.6 */
+        /* Non-Premier GPO Sample as % of Total Sample = 0.140 */
+
+        CASE
+        WHEN premier_gpo_member THEN
+            total_transaction_line_amount * (0.6 / (1 - 0.140))
+        ELSE
+            total_transaction_line_amount * ((1 - 0.6) / 0.140)
+        END / 0.251 / 0.856 / 0.991 AS weighted_estimated_spend_same_store,
+
+        CASE
+        WHEN premier_gpo_member THEN
+            total_transaction_quantity_in_predicted_uom * (0.6 / (1 - 0.140))
+        ELSE
+            total_transaction_quantity_in_predicted_uom * ((1 - 0.6) / 0.140)
+        END / 0.251 / 0.856 / 0.991 AS weighted_estimated_quantity_eaches_same_store,
+
+        CASE
+        WHEN premier_gpo_member THEN
+            total_transaction_line_amount_yoy_delta_same_dim * (0.6 / (1 - 0.140))
+        ELSE
+            total_transaction_line_amount_yoy_delta_same_dim * ((1 - 0.6) / 0.140)
+        END / 0.251 / 0.856 / 0.991 AS weighted_estimated_impact_of_adoption_change_on_spend_same_store,
+
+        CASE
+        WHEN premier_gpo_member THEN
+            count_of_departments_where_mfr_tp_is_primary_gsc * (0.6 / (1 - 0.140))
+        ELSE
+            count_of_departments_where_mfr_tp_is_primary_gsc * ((1 - 0.6) / 0.140)
+        END / 0.251 / 0.856 / 0.991 AS weighted_estimated_count_of_departments_where_mfr_tp_is_primary_gsc
+
+    FROM filter_to_rights
+
+)
+
+/* IMPORTANT: This data model cannot include facility_group, as that would identify ASCEND/SURPASS and 
+since this model has both quantity and spend, the ability to calculate an ASP for ASCEND/SURPASS. */
+SELECT * except(product_subcategory_l1, product_subcategory_l2, product_subcategory_l3, product_subcategory_l4, brand_name),
+    IFNULL(product_subcategory_l1, 'NONE / UNDER REVIEW') as product_subcategory_l1,
+    IFNULL(product_subcategory_l2, 'NONE / UNDER REVIEW') as product_subcategory_l2,
+    IFNULL(product_subcategory_l3, 'NONE / UNDER REVIEW') as product_subcategory_l3,
+    IFNULL(product_subcategory_l4, 'NONE / UNDER REVIEW') as product_subcategory_l4,	
+    IFNULL(brand_name, 'NONE / UNDER REVIEW') as brand_name,
+
+    NOT premier_reference_number IS NULL as product_matched,
+    SAFE_DIVIDE(estimated_spend_same_store, estimated_quantity_eaches_same_store) AS estimated_avg_selling_price,
+    SAFE_DIVIDE(weighted_estimated_spend_same_store, weighted_estimated_quantity_eaches_same_store) AS weighted_estimated_avg_selling_price
+FROM perform_extrapolation

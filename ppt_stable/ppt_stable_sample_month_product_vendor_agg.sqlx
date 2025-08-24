@@ -1,0 +1,233 @@
+config {
+  type: "table",
+  schema: "ssp_create_provider_transaction_base",
+  bigquery: {
+    clusterBy: ["product_contract_category", "manufacturer_top_parent_name", "transaction_month"]
+  },
+  tags: ["create_provider_transaction_base", "ssp", "mrb_dev"],
+  description: "TODO.",
+  columns: {
+
+  },
+  assertions: {
+
+  }
+}
+
+/* The following weights are updated by inspecting the workbook tabs listed below. Last update: 5/30/25 */
+
+/* BLOCK: Premier GPO Extrapolation */
+/* Premier GPO Stable Sample as % of Total Premier GPO Sample:
+    1) Supplier Growth Analysis workbook
+    2) Stable Sample as % of Total Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+    4) Take the value where Current Premier GPO Member = 'True' and Facility Present in All Months of Context = 'True'
+*/
+/* Premier GPO Stable Sample w/ Rights as % of Premier GPO Stable Sample:
+    1) Supplier Growth Analysis workbook
+    2) Has Rights as % of Stable Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+        - Facility Present in All Months of Context = 'True'
+    4) Take the value where Current Premier GPO Member = 'True' and Has Rights = 'True'
+*/
+/* END BLOCK: Premier GPO Extrapolation */
+
+
+/* BLOCK: US Acute Care Extrapolation */
+/* Total Sample as % of National Population:
+    1) Sample Representativeness workbook
+    2) Acute Beds Backfilled (Y/N In Premier Data) worksheet
+    3) Ensure sheet is filtered only on:
+        - DHC Hospital Type (remove Null and Health System)
+    4) Take the value for Total Acute Beds Backfilled IF Hospital where In Premier Data Extended = 'True'
+*/
+/* Stable Sample as % of Total Sample:
+    1) Supplier Growth Analysis workbook
+    2) Stable Sample as % of Total Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+    4) Take the Grand Total value where Facility Present in All Months of Context = 'True'
+*/
+/* Stable Sample w/ Rights as % of Total Stable Sample:
+    1) Supplier Growth Analysis workbook
+    2) Has Rights as % of Stable Sample (PPTi) sheet.
+    3) Ensure sheet is filtered only on:
+        - Transaction Month = most recent 24 months excluding current and prior month (or whichever months are included in the input table to this action / pipeline step, i.e. ppt_product_month_agg)
+        - Facility Type = 'Acute'
+        - Product Matched = 'True'
+        - Facility Present in All Months of Context = 'True'
+    4) Take the Grand Total value where Has Rights = 'True'
+*/
+/* END BLOCK: US Acute Care Extrapolation */
+
+
+WITH filter_to_rights AS (
+
+SELECT *
+FROM ${ref('ssp_create_provider_transaction_base', 'ppt_product_month_agg')}
+WHERE
+    has_rights = TRUE
+
+),
+
+/* TODO: Update from using static extrapolation values to dynamically determine these factors. */
+perform_extrapolation AS (
+
+SELECT
+    *,
+    /* For extrapolated_*_premier_only, we need to:
+        -For Premier GPO members:
+            -Account for the removal of facilities that are not present all 24 months (not in the "same store" subsample)
+                -> Divide by 'Premier GPO Stable Sample as % of Total Premier GPO Sample = 0.857'
+            -Account for the removal of facilities for which we don't have secondary use data rights (has_rights = FALSE)
+                -> Divide by 'Premier GPO Stable Sample w/ Rights as % of Premier GPO Stable Sample = 1.000'
+        -For NON-Premier GPO members:
+            -> Set to 0
+    */
+    CASE
+        WHEN premier_gpo_member THEN
+            total_transaction_line_amount / 0.857 / 1.000
+        ELSE
+            0
+    END AS extrapolated_spend_premier_only,
+
+    CASE
+        WHEN premier_gpo_member THEN
+            total_transaction_quantity_in_predicted_uom / 0.857 / 1.000
+        ELSE
+            0
+    END AS extrapolated_quantity_eaches_premier_only,
+
+    CASE
+        WHEN premier_gpo_member THEN
+            total_transaction_line_amount_yoy_delta_same_dim / 0.857 / 1.000
+        ELSE
+            0
+    END AS extrapolated_impact_of_adoption_change_on_spend_premier_only,
+
+    CASE
+        WHEN premier_gpo_member THEN
+            count_of_departments_where_mfr_tp_is_primary / 0.857 / 1.000
+        ELSE
+            0
+    END AS extrapolated_count_of_departments_where_mfr_tp_is_primary_premier_only,
+
+    /* For extrapolated_*, we need to:
+        -Account for the size of our total sample vs. the size of the population
+            -> Divide by 'Total Sample as % of National Population = 0.251'
+        -Account for the size of the stable sample vs. the size of the total sample
+            -> Divide by 'Stable Sample as % of Total Sample = 0.856'
+        -Account for the size of the stable sample with data rights vs. the size of the total stable sample
+            -> Divide by 'Stable Sample w/ Rights as % of Total Stable Sample = 0.991'
+
+    */
+
+    total_transaction_line_amount / 0.251 / 0.856 / 0.991  AS extrapolated_spend,
+
+    total_transaction_quantity_in_predicted_uom / 0.251 / 0.856 / 0.991  AS extrapolated_quantity_eaches,
+
+    total_transaction_line_amount_yoy_delta_same_dim / 0.251 / 0.856 / 0.991  AS extrapolated_impact_of_adoption_change_on_spend,
+
+    count_of_departments_where_mfr_tp_is_primary / 0.251 / 0.856 / 0.991  AS extrapolated_count_of_departments_where_mfr_tp_is_primary,
+
+    /* Below are UNextrapolated values. */
+
+    total_transaction_line_amount AS unextrapolated_spend,
+
+    total_transaction_quantity_in_predicted_uom AS unextrapolated_quantity_eaches,
+
+    total_transaction_line_amount_yoy_delta_same_dim AS unextrapolated_impact_of_adoption_change_on_spend,
+
+    count_of_departments_where_mfr_tp_is_primary AS unextrapolated_count_of_departments_where_mfr_tp_is_primary
+
+FROM filter_to_rights
+
+)
+
+/* =====================================================================
+BEGIN TEMPORARY HOT FIX – force select S2S products to appear as SUNMED AIRLIFE as manufacturer top‑parent.
+This enables us to demo to Airlife (they are OEM for these products).
+===================================================================== */
+
+, override_sunmed_fields AS (
+
+    SELECT pe.* EXCEPT (manufacturer_top_parent_name,premier_manufacturer_top_parent_entity_code),
+
+        -- overwrite when the premier_reference_number matches the list  
+        CASE  
+            WHEN premier_reference_number IN (  
+                '10303684','10303680','10303681','10303682','10303683'  
+            )  
+            THEN 'SUNMED GROUP HOLDINGS, LLC DBA AIRLIFE'  
+            ELSE manufacturer_top_parent_name  
+        END  AS manufacturer_top_parent_name,  
+
+        CASE  
+            WHEN premier_reference_number IN (  
+                '10303684','10303680','10303681','10303682','10303683'  
+            )  
+            THEN '622971'  
+            ELSE premier_manufacturer_top_parent_entity_code  
+        END  AS premier_manufacturer_top_parent_entity_code  
+    FROM perform_extrapolation AS pe
+
+)
+/* =====================================================================
+END TEMPORARY HOT FIX
+===================================================================== */
+
+SELECT
+    transaction_month,
+
+    product_contract_category,
+    IFNULL(premier_product_category, 'UNDER REVIEW') as premier_product_category,
+    IFNULL(product_subcategory_l1, 'NONE / UNDER REVIEW') as product_subcategory_l1,
+    IFNULL(product_subcategory_l2, 'NONE / UNDER REVIEW') as product_subcategory_l2,
+    IFNULL(product_subcategory_l3, 'NONE / UNDER REVIEW') as product_subcategory_l3,
+    IFNULL(product_subcategory_l4, 'NONE / UNDER REVIEW') as product_subcategory_l4,
+
+    manufacturer_top_parent_name,
+    premier_manufacturer_top_parent_entity_code,
+    manufacturer_name,
+    premier_manufacturer_entity_code,
+
+    IFNULL(brand_name, 'NONE / UNDER REVIEW') as brand_name,
+
+    NOT premier_reference_number IS NULL as product_matched,
+
+    xref_group,
+    
+    premier_reference_number,
+    manufacturer_part_number,
+    product_description,
+
+    vendor_top_parent_name,
+    vendor_top_parent_entity_code,
+
+    SUM(extrapolated_spend_premier_only) AS extrapolated_spend_premier_only,
+    SUM(extrapolated_quantity_eaches_premier_only) AS extrapolated_quantity_eaches_premier_only,
+    SUM(extrapolated_impact_of_adoption_change_on_spend_premier_only) AS extrapolated_impact_of_adoption_change_on_spend_premier_only,
+    SUM(extrapolated_count_of_departments_where_mfr_tp_is_primary_premier_only) AS extrapolated_count_of_departments_where_mfr_tp_is_primary_premier_only,
+
+    SUM(extrapolated_spend) AS extrapolated_spend,
+    SUM(extrapolated_quantity_eaches) AS extrapolated_quantity_eaches,
+    SUM(extrapolated_impact_of_adoption_change_on_spend) AS extrapolated_impact_of_adoption_change_on_spend,
+    SUM(extrapolated_count_of_departments_where_mfr_tp_is_primary) AS extrapolated_count_of_departments_where_mfr_tp_is_primary,
+
+    SUM(unextrapolated_spend) AS unextrapolated_spend,
+    SUM(unextrapolated_quantity_eaches) AS unextrapolated_quantity_eaches,
+    SUM(unextrapolated_impact_of_adoption_change_on_spend) AS unextrapolated_impact_of_adoption_change_on_spend,
+    SUM(unextrapolated_count_of_departments_where_mfr_tp_is_primary) AS unextrapolated_count_of_departments_where_mfr_tp_is_primary,
+
+    SAFE_DIVIDE(SUM(unextrapolated_spend), SUM(unextrapolated_quantity_eaches)) AS unextrapolated_avg_selling_price
+
+FROM override_sunmed_fields /* <-- revert the back to reference prior table when hotfix code removed */
+GROUP BY 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19

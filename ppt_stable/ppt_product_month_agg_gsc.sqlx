@@ -1,0 +1,447 @@
+config {
+  type: "table",
+  schema: "ssp_create_provider_transaction_base",
+  bigquery: {
+    clusterBy: ["transaction_month", "product_contract_category"]
+  },
+  tags: ["create_provider_transaction_base", "ssp"],
+  description: "TODO.",
+  columns: {
+
+  },
+  assertions: {
+
+  }
+}
+
+-- This query calculates a year-over-year (YoY) difference in total spend for a given product and facility department.
+-- The "total_transaction_line_amount_yoy_delta_same_dim" column measures how much the total spend for a product in a
+-- given month differs from the same month a year prior, considering only scenarios where there's a stable primary manufacturer.
+
+/*
+
+Business Logic Explanation for total_transaction_line_amount_yoy_delta_same_dim:
+The primary new column derived by this query is total_transaction_line_amount_yoy_delta_same_dim. This column calculates the year-over-year difference in total transaction line amounts for a given product and facility/department combination, but only under certain conditions. Specifically, it:
+
+-Compares the current month’s spend (total_transaction_line_amount) to the same month in the prior year.
+-If the department consistently had only one distinct primary manufacturer (based on the distinct_ppm_codes_in_past_18_months metric) over the preceding 18 months, the year-over-year difference is calculated.
+-If the current month has no spend but the prior year’s same month did, it reflects a “pure drop” (a negative delta).
+-If both the current and prior year months have spend, it reflects the increase or decrease in spend.
+-This ensures that the measure only reports year-over-year deltas when the department hasn’t changed its primary manufacturer mix too often, providing a more meaningful comparison for supply chain and purchasing trend analysis.
+-If, in the prior year, the facility and department did not purchase the product at all (meaning there was no established primary manufacturer at that time), this calculation will treat the prior year's total spend as zero. Consequently, when the facility starts buying the product for the first time in the current year, the year-over-year delta will be positive, reflecting growth from zero to the current spend. However, this positive YoY difference will only be shown if the distinct_ppm_codes_in_past_18_months condition (ensuring a stable primary manufacturer environment) is met. If multiple primary manufacturers were introduced within the past 18 months, the measure will not reflect this growth.
+
+*/
+
+/*
+
+Summary of the Steps:
+
+-Extract Data & Filter (all_transactions): Retrieves the source data filtered to a specific facility, department, and product, adjusting negative values to zero.
+-Identify Analysis Months & Facilities (limit_months, facilities_in_all_months, min_max_limit, analysis_months): Determines the months and facilities to consider, ensuring data completeness.
+-Aggregate Data (grouped_data): Aggregates transactions at a monthly granularity, capturing spend, quantity, and other attributes.
+-*Compute Distinct PPM (fd_xg_ CTEs)**: Prepares a full (facility, department, gsc, month) grid and calculates how stable the primary manufacturer landscape is over the past 18 months.
+-Create a Complete Dimension/Month Grid (complete_grid): Ensures every dimension/month combination is represented, even if no current-month spend exists.
+-Join & Compute YoY Delta: Joins current and prior-year data, applying COALESCE for dimension fallback and handling NULL keys. The total_transaction_line_amount_yoy_delta_same_dim column is derived using the logic described above, revealing meaningful YoY changes in spend only under stable primary manufacturer conditions.
+
+*/
+
+WITH 
+-- all_transactions: 
+-- Pulls a 42-month window of transaction data for the specified facility, department, and product reference number.
+-- Negative transaction amounts are treated as zero (no negative spend).
+all_transactions AS (
+  SELECT
+    *,
+    CASE
+      WHEN total_transaction_line_amount < 0 THEN 0
+      ELSE total_transaction_line_amount
+    END AS adjusted_total_transaction_line_amount
+  FROM ${ref('ssp_create_provider_transaction_base','filter_to_acute_only')}
+  WHERE transaction_month BETWEEN 
+    CASE 
+        WHEN extract(day from current_date()) <= 15 THEN
+            DATE_SUB(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 MONTH), MONTH), INTERVAL 42 MONTH)
+        ELSE 
+            DATE_SUB(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH), INTERVAL 42 MONTH)
+    END
+	AND 
+    CASE
+        WHEN extract(day from current_date()) <= 15 THEN
+            DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 2 MONTH)
+        ELSE
+	        DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH)
+    END
+),
+
+-- limit_months:
+-- Identifies the set of "current" months under focus (a 24-month lookback up to 2 months ago).
+limit_months AS (
+  SELECT DISTINCT transaction_month
+  FROM all_transactions
+  WHERE transaction_month BETWEEN
+    CASE 
+        WHEN extract(day from current_date()) <= 15 THEN
+            DATE_SUB(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 2 MONTH), MONTH), INTERVAL 23 MONTH)
+        ELSE 
+            DATE_SUB(DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH), MONTH), INTERVAL 23 MONTH)
+    END
+	AND 
+    CASE
+        WHEN extract(day from current_date()) <= 15 THEN
+            DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 2 MONTH)
+        ELSE
+	        DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH)
+    END
+),
+
+-- facilities_in_all_months:
+-- Ensures we only consider facilities that appear consistently in every month within limit_months.
+facilities_in_all_months AS (
+  SELECT facility_id
+  FROM all_transactions
+  WHERE transaction_month IN (SELECT transaction_month FROM limit_months)
+  GROUP BY facility_id
+  HAVING COUNT(DISTINCT transaction_month) = (SELECT COUNT(DISTINCT transaction_month) FROM limit_months)
+),
+
+-- min_max_limit:
+-- Finds the earliest and latest limit months for defining the analysis range.
+min_max_limit AS (
+  SELECT
+    MIN(transaction_month) AS min_limit_month,
+    MAX(transaction_month) AS max_limit_month
+  FROM limit_months
+),
+
+-- analysis_months:
+-- Creates a date array from 18 months before the earliest limit_month to the latest limit_month,
+-- ensuring we have enough historical data for the distinct PPM calculation.
+analysis_months AS (
+  SELECT month AS transaction_month
+  FROM UNNEST(
+    GENERATE_DATE_ARRAY(
+      (SELECT DATE_SUB(min_limit_month, INTERVAL 18 MONTH) FROM min_max_limit),
+      (SELECT max_limit_month FROM min_max_limit),
+      INTERVAL 1 MONTH
+    )
+  ) month
+),
+
+-- grouped_data:
+-- Aggregates transactions by month and all relevant dimensions. Produces a monthly roll-up of spend and quantities.
+grouped_data AS (
+  SELECT
+    allt.has_rights,
+    allt.member_state,
+    allt.premier_ascend_surpass_member,
+    allt.premier_gpo_member,
+    allt.predicted_standard_department_descr,
+    allt.predicted_standard_department_group_descr,
+    allt.predicted_standard_department_type_descr,
+    allt.manufacturer_top_parent_name,
+    allt.premier_manufacturer_top_parent_entity_code,
+    allt.manufacturer_name,
+    allt.premier_manufacturer_entity_code,
+    allt.manufacturer_part_number,
+    allt.product_description,
+    allt.premier_reference_number,
+    allt.premier_product_category,
+    allt.product_contract_category,
+    allt.product_group_category,
+    allt.product_subcategory_l1,
+    allt.product_subcategory_l2,
+    allt.product_subcategory_l3,
+    allt.product_subcategory_l4,
+    allt.full_path_to_lowest_populated_product_subcategory,
+    allt.brand_name,
+    allt.business_unit,
+    allt.profit_center,
+    allt.product_group_1,
+    allt.product_group_2,
+    allt.gsc,
+    allt.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc,
+    allt.primary_manufacturer_top_parent_name_for_facility_department_and_gsc,
+    allt.health_system_primary_indicator_txn_gsc,
+    allt.vendor_top_parent_name,
+    allt.vendor_top_parent_entity_code,
+    allt.vendor_name,
+    allt.premier_vendor_entity_code,
+    allt.transaction_month,
+    allt.facility_id,
+    allt.facility_department_id,
+    SUM(allt.adjusted_total_transaction_line_amount) AS total_transaction_line_amount,
+    SUM(allt.total_transaction_quantity_in_predicted_uom) AS total_transaction_quantity_in_predicted_uom,
+    SAFE_DIVIDE(
+      SUM(allt.adjusted_total_transaction_line_amount),
+      SUM(allt.total_transaction_quantity_in_predicted_uom)
+    ) AS weighted_avg_selling_price,
+    SUM(allt.mfr_tp_gained_primary_status_count_gsc) AS mfr_tp_gained_primary_status_count_gsc,
+    SUM(allt.count_of_departments_where_mfr_tp_is_primary_gsc) AS count_of_departments_where_mfr_tp_is_primary_gsc
+  FROM all_transactions allt
+  INNER JOIN facilities_in_all_months fam ON allt.facility_id = fam.facility_id
+  GROUP BY
+    allt.has_rights,
+    allt.member_state,
+    allt.premier_ascend_surpass_member,
+    allt.premier_gpo_member,
+    allt.predicted_standard_department_descr,
+    allt.predicted_standard_department_group_descr,
+    allt.predicted_standard_department_type_descr,
+    allt.manufacturer_top_parent_name,
+    allt.premier_manufacturer_top_parent_entity_code,
+    allt.manufacturer_name,
+    allt.premier_manufacturer_entity_code,
+    allt.manufacturer_part_number,
+    allt.product_description,
+    allt.premier_reference_number,
+    allt.premier_product_category,
+    allt.product_contract_category,
+    allt.product_group_category,
+    allt.product_subcategory_l1,
+    allt.product_subcategory_l2,
+    allt.product_subcategory_l3,
+    allt.product_subcategory_l4,
+    allt.full_path_to_lowest_populated_product_subcategory,
+    allt.brand_name,
+    allt.business_unit,
+    allt.profit_center,
+    allt.product_group_1,
+    allt.product_group_2,
+    allt.gsc,
+    allt.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc,
+    allt.primary_manufacturer_top_parent_name_for_facility_department_and_gsc,
+    allt.health_system_primary_indicator_txn_gsc,
+    allt.vendor_top_parent_name,
+    allt.vendor_top_parent_entity_code,
+    allt.vendor_name,
+    allt.premier_vendor_entity_code,
+    allt.transaction_month,
+    allt.facility_id,
+    allt.facility_department_id
+),
+
+-- fd_xg_pairs:
+-- Identifies all unique (facility_department_id, gsc) pairs from the base transaction data.
+fd_xg_pairs AS (
+  SELECT DISTINCT facility_department_id, gsc
+  FROM all_transactions
+),
+
+-- fd_xg_all_months:
+-- Creates a full grid of (facility_department_id, gsc, transaction_month) for the extended analysis period,
+-- ensuring we have records for months even if no purchases were made.
+fd_xg_all_months AS (
+  SELECT
+    p.facility_department_id,
+    p.gsc,
+    am.transaction_month
+  FROM fd_xg_pairs p
+  CROSS JOIN analysis_months am
+),
+
+-- fd_xg_all_months_enriched:
+-- For each (facility_department_id, gsc, transaction_month), calculates how many distinct primary
+-- premier manufacturer codes existed in the preceding 18 months. This allows us to determine if there's a single stable primary manufacturer.
+fd_xg_all_months_enriched AS (
+  SELECT
+    fd_xg_all_months.*,
+    (
+      SELECT COUNT(DISTINCT alt2.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc)
+      FROM all_transactions alt2
+      WHERE alt2.facility_department_id = fd_xg_all_months.facility_department_id
+        AND alt2.gsc = fd_xg_all_months.gsc
+        AND alt2.transaction_month BETWEEN DATE_SUB(fd_xg_all_months.transaction_month, INTERVAL 18 MONTH) AND fd_xg_all_months.transaction_month
+    ) AS distinct_ppm_codes_in_past_18_months
+  FROM fd_xg_all_months
+),
+
+-- unique_dimension_keys_no_month:
+-- Extracts all unique dimension combinations (excluding month) from grouped_data.
+-- This serves as a key set for building a comprehensive dimension/month grid.
+unique_dimension_keys_no_month AS (
+  SELECT DISTINCT
+    facility_id,
+    facility_department_id,
+    predicted_standard_department_descr,
+    premier_manufacturer_top_parent_entity_code,
+    premier_manufacturer_entity_code,
+    vendor_top_parent_entity_code,
+    premier_vendor_entity_code,
+    premier_reference_number,
+    primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc,
+    gsc
+  FROM grouped_data
+),
+
+-- complete_grid:
+-- Cross-joins the dimension keys with the limit months to ensure we have a record for every dimension/month combination in our main timeframe.
+-- Some of these will have no spend in the current year month, allowing us to detect "pure drop" scenarios.
+complete_grid AS (
+  SELECT
+    uk.facility_id,
+    uk.facility_department_id,
+    uk.predicted_standard_department_descr,
+    uk.premier_manufacturer_top_parent_entity_code,
+    uk.premier_manufacturer_entity_code,
+    uk.vendor_top_parent_entity_code,
+    uk.premier_vendor_entity_code,
+    uk.premier_reference_number,
+    uk.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc,
+    uk.gsc,
+    lm.transaction_month
+  FROM unique_dimension_keys_no_month uk
+  CROSS JOIN limit_months lm
+)
+
+-- Final SELECT:
+-- Joins the complete grid to the enriched month/facility/department data, current-year grouped_data (gd), and prior-year grouped_data (prior_gd).
+-- Handles NULL keys by allowing rows to join if both sides are NULL.
+-- Calculates measures including total spend, avg. price, and crucially the YoY delta measure "total_transaction_line_amount_yoy_delta_same_dim".
+SELECT
+  cg.facility_id,
+  cg.facility_department_id,
+  cg.predicted_standard_department_descr,
+  cg.premier_manufacturer_top_parent_entity_code,
+  cg.premier_manufacturer_entity_code,
+  cg.vendor_top_parent_entity_code,
+  cg.premier_vendor_entity_code,
+  cg.premier_reference_number,
+  cg.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc,
+  cg.gsc,
+  cg.transaction_month,
+  COALESCE(gd.has_rights, prior_gd.has_rights) AS has_rights,
+  COALESCE(gd.member_state, prior_gd.member_state) AS member_state,
+  COALESCE(gd.premier_ascend_surpass_member, prior_gd.premier_ascend_surpass_member) AS premier_ascend_surpass_member,
+  COALESCE(gd.premier_gpo_member, prior_gd.premier_gpo_member) AS premier_gpo_member,
+  COALESCE(gd.predicted_standard_department_group_descr, prior_gd.predicted_standard_department_group_descr) AS predicted_standard_department_group_descr,
+  COALESCE(gd.predicted_standard_department_type_descr, prior_gd.predicted_standard_department_type_descr) AS predicted_standard_department_type_descr,
+  COALESCE(gd.manufacturer_top_parent_name, prior_gd.manufacturer_top_parent_name) AS manufacturer_top_parent_name,
+  COALESCE(gd.manufacturer_name, prior_gd.manufacturer_name) AS manufacturer_name,
+  COALESCE(gd.manufacturer_part_number, prior_gd.manufacturer_part_number) AS manufacturer_part_number,
+  COALESCE(gd.product_description, prior_gd.product_description) AS product_description,
+  COALESCE(gd.premier_product_category, prior_gd.premier_product_category) AS premier_product_category,
+  COALESCE(gd.product_contract_category, prior_gd.product_contract_category) AS product_contract_category,
+  COALESCE(gd.product_group_category, prior_gd.product_group_category) AS product_group_category,
+  COALESCE(gd.product_subcategory_l1, prior_gd.product_subcategory_l1) AS product_subcategory_l1,
+  COALESCE(gd.product_subcategory_l2, prior_gd.product_subcategory_l2) AS product_subcategory_l2,
+  COALESCE(gd.product_subcategory_l3, prior_gd.product_subcategory_l3) AS product_subcategory_l3,
+  COALESCE(gd.product_subcategory_l4, prior_gd.product_subcategory_l4) AS product_subcategory_l4,
+  COALESCE(gd.full_path_to_lowest_populated_product_subcategory, prior_gd.full_path_to_lowest_populated_product_subcategory) AS full_path_to_lowest_populated_product_subcategory,
+  COALESCE(gd.business_unit, prior_gd.business_unit) AS business_unit,
+  COALESCE(gd.profit_center, prior_gd.profit_center) AS profit_center,
+  COALESCE(gd.product_group_1, prior_gd.product_group_1) AS product_group_1,
+  COALESCE(gd.product_group_2, prior_gd.product_group_2) AS product_group_2,
+  COALESCE(gd.brand_name, prior_gd.brand_name) AS brand_name,
+  COALESCE(gd.health_system_primary_indicator_txn_gsc, prior_gd.health_system_primary_indicator_txn_gsc) AS health_system_primary_indicator_txn_gsc,
+  COALESCE(gd.primary_manufacturer_top_parent_name_for_facility_department_and_gsc, prior_gd.primary_manufacturer_top_parent_name_for_facility_department_and_gsc) AS primary_manufacturer_top_parent_name_for_facility_department_and_gsc,
+  COALESCE(gd.vendor_top_parent_name, prior_gd.vendor_top_parent_name) AS vendor_top_parent_name,
+  COALESCE(gd.vendor_name, prior_gd.vendor_name) AS vendor_name,
+  SUM(COALESCE(gd.total_transaction_line_amount,0)) AS total_transaction_line_amount,
+  SUM(COALESCE(gd.total_transaction_quantity_in_predicted_uom,0)) AS total_transaction_quantity_in_predicted_uom,
+  SAFE_DIVIDE(
+    SUM(COALESCE(gd.total_transaction_line_amount,0)),
+    SUM(COALESCE(gd.total_transaction_quantity_in_predicted_uom,0))
+  ) AS weighted_avg_selling_price,
+  SUM(COALESCE(gd.mfr_tp_gained_primary_status_count_gsc,0)) AS mfr_tp_gained_primary_status_count_gsc,
+  /* count_of_departments_where_mfr_tp_is_primary_gsc should be null (not 0) for rows that only exist to represent a YoY decline
+    in total_transaction_line_amount_yoy_delta_same_dim. If we populated this value for these rows, it may inflate the value
+    of this field when aggregated. */
+  SUM(COALESCE(gd.count_of_departments_where_mfr_tp_is_primary_gsc,NULL)) AS count_of_departments_where_mfr_tp_is_primary_gsc,
+  (
+    SUM(
+      IF(
+        fd_xg_all_months_enriched.distinct_ppm_codes_in_past_18_months = 1,
+        COALESCE(gd.total_transaction_line_amount,0),
+        NULL
+      )
+    )
+    -
+    COALESCE(
+      SUM(
+        IF(
+          fd_xg_all_months_enriched.distinct_ppm_codes_in_past_18_months = 1,
+          prior_gd.total_transaction_line_amount,
+          NULL
+        )
+      ),
+      0
+    )
+  ) AS total_transaction_line_amount_yoy_delta_same_dim
+FROM complete_grid cg
+  LEFT JOIN fd_xg_all_months_enriched
+    ON ((cg.facility_department_id = fd_xg_all_months_enriched.facility_department_id OR (cg.facility_department_id IS NULL AND fd_xg_all_months_enriched.facility_department_id IS NULL))
+    AND (cg.gsc = fd_xg_all_months_enriched.gsc OR (cg.gsc IS NULL AND fd_xg_all_months_enriched.gsc IS NULL))
+    AND (cg.transaction_month = fd_xg_all_months_enriched.transaction_month OR (cg.transaction_month IS NULL AND fd_xg_all_months_enriched.transaction_month IS NULL)))
+  LEFT JOIN grouped_data gd
+    ON ((cg.facility_id = gd.facility_id OR (cg.facility_id IS NULL AND gd.facility_id IS NULL))
+    AND (cg.facility_department_id = gd.facility_department_id OR (cg.facility_department_id IS NULL AND gd.facility_department_id IS NULL))
+    AND (cg.predicted_standard_department_descr = gd.predicted_standard_department_descr OR (cg.predicted_standard_department_descr IS NULL AND gd.predicted_standard_department_descr IS NULL))
+    AND (cg.premier_manufacturer_top_parent_entity_code = gd.premier_manufacturer_top_parent_entity_code OR (cg.premier_manufacturer_top_parent_entity_code IS NULL AND gd.premier_manufacturer_top_parent_entity_code IS NULL))
+    AND (cg.premier_manufacturer_entity_code = gd.premier_manufacturer_entity_code OR (cg.premier_manufacturer_entity_code IS NULL AND gd.premier_manufacturer_entity_code IS NULL))
+    AND (cg.vendor_top_parent_entity_code = gd.vendor_top_parent_entity_code OR (cg.vendor_top_parent_entity_code IS NULL AND gd.vendor_top_parent_entity_code IS NULL))
+    AND (cg.premier_vendor_entity_code = gd.premier_vendor_entity_code OR (cg.premier_vendor_entity_code IS NULL AND gd.premier_vendor_entity_code IS NULL))
+    AND (cg.premier_reference_number = gd.premier_reference_number OR (cg.premier_reference_number IS NULL AND gd.premier_reference_number IS NULL))
+    AND (cg.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc = gd.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc OR (cg.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc IS NULL AND gd.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc IS NULL))
+    AND (cg.gsc = gd.gsc OR (cg.gsc IS NULL AND gd.gsc IS NULL))
+    AND (cg.transaction_month = gd.transaction_month OR (cg.transaction_month IS NULL AND gd.transaction_month IS NULL)))
+  LEFT JOIN grouped_data prior_gd
+    ON ((cg.facility_id = prior_gd.facility_id OR (cg.facility_id IS NULL AND prior_gd.facility_id IS NULL))
+    AND (cg.facility_department_id = prior_gd.facility_department_id OR (cg.facility_department_id IS NULL AND prior_gd.facility_department_id IS NULL))
+    AND (cg.predicted_standard_department_descr = prior_gd.predicted_standard_department_descr OR (cg.predicted_standard_department_descr IS NULL AND prior_gd.predicted_standard_department_descr IS NULL))
+    AND (cg.premier_manufacturer_top_parent_entity_code = prior_gd.premier_manufacturer_top_parent_entity_code OR (cg.premier_manufacturer_top_parent_entity_code IS NULL AND prior_gd.premier_manufacturer_top_parent_entity_code IS NULL))
+    AND (cg.premier_manufacturer_entity_code = prior_gd.premier_manufacturer_entity_code OR (cg.premier_manufacturer_entity_code IS NULL AND prior_gd.premier_manufacturer_entity_code IS NULL))
+    AND (cg.vendor_top_parent_entity_code = prior_gd.vendor_top_parent_entity_code OR (cg.vendor_top_parent_entity_code IS NULL AND prior_gd.vendor_top_parent_entity_code IS NULL))
+    AND (cg.premier_vendor_entity_code = prior_gd.premier_vendor_entity_code OR (cg.premier_vendor_entity_code IS NULL AND prior_gd.premier_vendor_entity_code IS NULL))
+    AND (cg.premier_reference_number = prior_gd.premier_reference_number OR (cg.premier_reference_number IS NULL AND prior_gd.premier_reference_number IS NULL))
+    AND (cg.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc = prior_gd.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc OR (cg.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc IS NULL AND prior_gd.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc IS NULL))
+    AND (cg.gsc = prior_gd.gsc OR (cg.gsc IS NULL AND prior_gd.gsc IS NULL))
+    AND ((DATE_SUB(cg.transaction_month, INTERVAL 12 MONTH) = prior_gd.transaction_month) OR (DATE_SUB(cg.transaction_month, INTERVAL 12 MONTH) IS NULL AND prior_gd.transaction_month IS NULL)))
+WHERE cg.transaction_month IN (SELECT transaction_month FROM limit_months)
+  AND (
+    COALESCE(gd.total_transaction_line_amount,0) > 0
+    OR
+    (
+      COALESCE(gd.total_transaction_line_amount,0) = 0
+      AND COALESCE(prior_gd.total_transaction_line_amount,0) > 0
+      AND fd_xg_all_months_enriched.distinct_ppm_codes_in_past_18_months = 1
+    )
+  )
+GROUP BY
+  cg.facility_id,
+  cg.facility_department_id,
+  cg.predicted_standard_department_descr,
+  cg.premier_manufacturer_top_parent_entity_code,
+  cg.premier_manufacturer_entity_code,
+  cg.vendor_top_parent_entity_code,
+  cg.premier_vendor_entity_code,
+  cg.premier_reference_number,
+  cg.primary_premier_manufacturer_top_parent_entity_code_for_facility_department_and_gsc,
+  cg.gsc,
+  cg.transaction_month,
+  COALESCE(gd.has_rights, prior_gd.has_rights),
+  COALESCE(gd.member_state, prior_gd.member_state),
+  COALESCE(gd.premier_ascend_surpass_member, prior_gd.premier_ascend_surpass_member),
+  COALESCE(gd.premier_gpo_member, prior_gd.premier_gpo_member),
+  COALESCE(gd.predicted_standard_department_group_descr, prior_gd.predicted_standard_department_group_descr),
+  COALESCE(gd.predicted_standard_department_type_descr, prior_gd.predicted_standard_department_type_descr),
+  COALESCE(gd.manufacturer_top_parent_name, prior_gd.manufacturer_top_parent_name),
+  COALESCE(gd.manufacturer_name, prior_gd.manufacturer_name),
+  COALESCE(gd.manufacturer_part_number, prior_gd.manufacturer_part_number),
+  COALESCE(gd.product_description, prior_gd.product_description),
+  COALESCE(gd.premier_product_category, prior_gd.premier_product_category),
+  COALESCE(gd.product_contract_category, prior_gd.product_contract_category),
+  COALESCE(gd.product_group_category, prior_gd.product_group_category),
+  COALESCE(gd.product_subcategory_l1, prior_gd.product_subcategory_l1),
+  COALESCE(gd.product_subcategory_l2, prior_gd.product_subcategory_l2),
+  COALESCE(gd.product_subcategory_l3, prior_gd.product_subcategory_l3),
+  COALESCE(gd.product_subcategory_l4, prior_gd.product_subcategory_l4),
+  COALESCE(gd.full_path_to_lowest_populated_product_subcategory, prior_gd.full_path_to_lowest_populated_product_subcategory),
+  COALESCE(gd.business_unit, prior_gd.business_unit),
+  COALESCE(gd.profit_center, prior_gd.profit_center),
+  COALESCE(gd.product_group_1, prior_gd.product_group_1),
+  COALESCE(gd.product_group_2, prior_gd.product_group_2),
+  COALESCE(gd.brand_name, prior_gd.brand_name),
+  COALESCE(gd.health_system_primary_indicator_txn_gsc, prior_gd.health_system_primary_indicator_txn_gsc),
+  COALESCE(gd.primary_manufacturer_top_parent_name_for_facility_department_and_gsc, prior_gd.primary_manufacturer_top_parent_name_for_facility_department_and_gsc),
+  COALESCE(gd.vendor_top_parent_name, prior_gd.vendor_top_parent_name),
+  COALESCE(gd.vendor_name, prior_gd.vendor_name)
